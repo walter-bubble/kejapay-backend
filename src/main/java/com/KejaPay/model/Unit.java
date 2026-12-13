@@ -1,5 +1,6 @@
 package com.KejaPay.model;
 
+import com.KejaPay.enums.RoomType;
 import com.KejaPay.enums.UnitStatus;
 import jakarta.persistence.*;
 import lombok.*;
@@ -47,6 +48,19 @@ public class Unit {
     @Enumerated(EnumType.STRING)
     @Column(nullable = false)
     private UnitStatus unitStatus;
+
+    @Column(nullable = false,length = 150)
+    private String location;
+
+    @Column(length = 2500)
+    private String description;
+
+    @Enumerated(EnumType.STRING)
+    @Column(nullable = false)
+    private RoomType roomType;
+
+    @Column(length = 500)
+    private String photoUrl;
 
     @CreationTimestamp
     @Column(updatable = false)

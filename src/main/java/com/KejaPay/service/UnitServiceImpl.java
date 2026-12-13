@@ -2,12 +2,18 @@ package com.KejaPay.service;
 
 import com.KejaPay.dto.request.AssignUnitRequest;
 import com.KejaPay.dto.request.CreateUnit;
+import com.KejaPay.dto.response.NotificationResponse;
 import com.KejaPay.dto.response.UnitResponse;
+import com.KejaPay.enums.InvoiceStatus;
 import com.KejaPay.enums.Role;
+import com.KejaPay.enums.RoomType;
 import com.KejaPay.enums.UnitStatus;
+import com.KejaPay.model.Invoice;
+import com.KejaPay.model.LandlordNotification;
 import com.KejaPay.model.Unit;
 import com.KejaPay.model.User;
 import com.KejaPay.repository.InvoiceRepository;
+import com.KejaPay.repository.LandlordNotificationRepository;
 import com.KejaPay.repository.UnitRepository;
 import com.KejaPay.repository.UserRepository;
 import com.walter.toolkit.security_starter.exception.ApiException;
@@ -18,9 +24,19 @@ import org.springframework.security.core.Authentication;
 import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.web.multipart.MultipartFile;
 
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.nio.file.StandardCopyOption;
+import java.time.LocalDate;
+import java.time.ZoneId;
+import java.time.format.DateTimeFormatter;
 import java.util.List;
 import java.util.Locale;
+import java.util.UUID;
 
 @Service
 public class UnitServiceImpl implements UnitService {
@@ -28,11 +44,13 @@ public class UnitServiceImpl implements UnitService {
     private final UnitRepository unitRepository;
     private final UserRepository userRepository;
     private final InvoiceRepository invoiceRepository;
+    private final LandlordNotificationRepository notificationRepository;
 
-    public UnitServiceImpl(UnitRepository unitRepository, UserRepository userRepository, InvoiceRepository invoiceRepository){
+    public UnitServiceImpl(UnitRepository unitRepository, UserRepository userRepository, InvoiceRepository invoiceRepository,LandlordNotificationRepository notificationRepository){
         this.unitRepository = unitRepository;
         this.userRepository = userRepository;
         this.invoiceRepository = invoiceRepository;
+        this.notificationRepository = notificationRepository;
     }
 
     @Override
@@ -44,12 +62,19 @@ public class UnitServiceImpl implements UnitService {
                 landlord.getId(),
                 createUnit.propertyName().trim(),
                 createUnit.unitNumber().trim())) {
-            throw new ApiException(HttpStatus.CONFLICT, "ERR_UNIT_EXISTS", "Room already exists in the property"); // <--- CHANGED: UPPER_SNAKE error code
+            throw new ApiException(HttpStatus.CONFLICT, "ERR_UNIT_EXISTS", "Room already exists in the property");
         }
         Unit unit = Unit.builder()
                 .unitNumber(createUnit.unitNumber().trim())
                 .propertyName(createUnit.propertyName().trim())
+                .location(createUnit.location() != null && !createUnit.location().isBlank()
+                        ? createUnit.location().trim()
+                        : "Murang'a")
+                .description(createUnit.description() != null && !createUnit.description().isBlank()
+                        ? createUnit.description().trim()
+                        : null)
                 .monthlyRent(createUnit.monthlyRent())
+                .roomType(createUnit.roomType()!=null?createUnit.roomType(): RoomType.BEDSITTER)
                 .unitStatus(UnitStatus.VACANT)
                 .landlord(landlord)
                 .build();
@@ -69,14 +94,13 @@ public class UnitServiceImpl implements UnitService {
                     .map(unit -> mapToResponse(unit, true))
                     .toList();
         }
-        // <--- CHANGED: Tenants default to browsing VACANT rooms only (protects occupied rooms from scraping)
+
         List<Unit> vacantUnits = unitRepository.findByUnitStatus(UnitStatus.VACANT);
         return vacantUnits.stream()
                 .map(unit -> mapToResponse(unit, false))
                 .toList();
     }
 
-    // <--- ADDED: GET /api/units/{id}
     @Override
     @PreAuthorize("hasAnyRole('LANDLORD','TENANT')")
     @Transactional(readOnly = true)
@@ -94,7 +118,6 @@ public class UnitServiceImpl implements UnitService {
         return mapToResponse(unit, isLandlordOwner || isAssignedTenant);
     }
 
-    // <--- ADDED: GET /api/units/my-unit — returns the logged-in tenant's assigned room(s)
     @Override
     @PreAuthorize("hasRole('TENANT')")
     @Transactional(readOnly = true)
@@ -105,7 +128,6 @@ public class UnitServiceImpl implements UnitService {
                 .toList();
     }
 
-    // <--- ADDED: PUT /api/units/{id} — update room details
     @Override
     @PreAuthorize("hasRole('LANDLORD')")
     @Transactional
@@ -115,12 +137,17 @@ public class UnitServiceImpl implements UnitService {
 
         unit.setUnitNumber(updateRequest.unitNumber().trim());
         unit.setPropertyName(updateRequest.propertyName().trim());
+        if (updateRequest.location() != null && !updateRequest.location().isBlank()) {
+            unit.setLocation(updateRequest.location().trim());
+        }
+        unit.setDescription(updateRequest.description() != null && !updateRequest.description().isBlank()
+                ? updateRequest.description().trim()
+                : null);
         unit.setMonthlyRent(updateRequest.monthlyRent());
 
         return mapToResponse(unitRepository.save(unit), true);
     }
 
-    // <--- ADDED: DELETE /api/units/{id} — only allowed if the unit has no invoices
     @Override
     @PreAuthorize("hasRole('LANDLORD')")
     @Transactional
@@ -150,7 +177,6 @@ public class UnitServiceImpl implements UnitService {
         return completeAssignment(unit, tenant);
     }
 
-    // <--- ADDED: PUT /api/units/{unitId}/assign — assign tenant by email or phone number
     @Override
     @PreAuthorize("hasRole('LANDLORD')")
     @Transactional
@@ -165,7 +191,123 @@ public class UnitServiceImpl implements UnitService {
         return completeAssignment(unit, tenant);
     }
 
-    // <--- ADDED: PUT /api/units/{unitId}/vacate — unassign tenant and flip back to VACANT
+    @Override
+    @Transactional(readOnly = true)
+    public List<UnitResponse> getPublicVacantUnits() {
+        return unitRepository.findByUnitStatus(UnitStatus.VACANT).stream()
+                .map(unit -> new UnitResponse(
+                        unit.getId(),
+                        unit.getUnitNumber(),
+                        unit.getPropertyName(),
+                        unit.getLocation(),
+                        unit.getDescription(),
+                        unit.getMonthlyRent(),
+                        unit.getRoomType(),
+                        unit.getPhotoUrl(),
+                        unit.getUnitStatus(),
+                        unit.getLandlord().getFullName(),
+                        null,
+                        null,
+                        null
+                ))
+                .toList();
+    }
+
+    @Override
+    @PreAuthorize("hasRole('LANDLORD')")
+    @Transactional
+    public UnitResponse uploadUnitPhoto(Long unitId, MultipartFile file) {
+        User landlord = getCurrentUser();
+        Unit unit = getOwnedUnit(unitId, landlord);
+
+        if (file == null || file.isEmpty()) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, "ERR_EMPTY_FILE", "Please select an image file to upload");
+        }
+        String contentType = file.getContentType();
+        if (contentType == null || !List.of("image/jpeg", "image/png", "image/webp").contains(contentType)) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, "ERR_INVALID_IMAGE", "Only JPG, PNG, or WebP images are allowed");
+        }
+
+        try {
+            Path uploadDir = Paths.get("uploads", "units");
+            Files.createDirectories(uploadDir);
+
+            String ext = contentType.equals("image/png") ? ".png" : contentType.equals("image/webp") ? ".webp" : ".jpg";
+            String filename = "unit-" + unit.getId() + "-" + UUID.randomUUID().toString().substring(0, 8) + ext;
+            Path targetPath = uploadDir.resolve(filename);
+            Files.copy(file.getInputStream(), targetPath, StandardCopyOption.REPLACE_EXISTING);
+
+            unit.setPhotoUrl("/uploads/units/" + filename);
+            return mapToResponse(unitRepository.save(unit), true);
+        } catch (IOException ex) {
+            throw new ApiException(HttpStatus.INTERNAL_SERVER_ERROR, "ERR_UPLOAD_FAILED", "Failed to save unit photo");
+        }
+    }
+
+    @Override
+    @PreAuthorize("hasRole('TENANT')")
+    @Transactional
+    public UnitResponse bookUnit(Long unitId) {
+        User tenant = getCurrentUser();
+        Unit unit = unitRepository.findById(unitId)
+                .orElseThrow(() -> new ApiException(HttpStatus.NOT_FOUND, "ERR_UNIT_NOT_FOUND", "Unit not found"));
+
+        UnitResponse booked = completeAssignment(unit, tenant);
+
+        LocalDate todayNairobi = LocalDate.now(ZoneId.of("Africa/Nairobi"));
+        String billingMonth = todayNairobi.format(DateTimeFormatter.ofPattern("yyyy-MM"));
+        if (!invoiceRepository.existsByUnitIdAndBillingMonth(unit.getId(), billingMonth)) {
+            String sanitizedUnit = unit.getUnitNumber().trim().replaceAll("\\s+", "-").toUpperCase();
+            String invoiceNumber = "INV-" + billingMonth + "-" + sanitizedUnit + "-" + unit.getId();
+            invoiceRepository.save(Invoice.builder()
+                    .invoiceNumber(invoiceNumber)
+                    .billingMonth(billingMonth)
+                    .amountDue(unit.getMonthlyRent())
+                    .dueDate(todayNairobi.plusDays(3))
+                    .invoiceStatus(InvoiceStatus.UNPAID)
+                    .unit(unit)
+                    .user(tenant)
+                    .build());
+        }
+
+        String alertMsg = String.format(
+                "%s (%s · %s) booked Unit %s at %s (%s).",
+                tenant.getFullName(),
+                tenant.getPhoneNumber(),
+                tenant.getEmailAddress(),
+                unit.getUnitNumber(),
+                unit.getPropertyName(),
+                unit.getLocation()
+        );
+        notificationRepository.save(LandlordNotification.builder()
+                .landlord(unit.getLandlord())
+                .message(alertMsg)
+                .build());
+
+        return booked;
+    }
+
+    @Override
+    @PreAuthorize("hasRole('LANDLORD')")
+    @Transactional(readOnly = true)
+    public List<NotificationResponse> getLandlordNotifications() {
+        User landlord = getCurrentUser();
+        return notificationRepository.findTop20ByLandlordIdOrderByCreatedAtDesc(landlord.getId()).stream()
+                .map(n -> new NotificationResponse(n.getId(), n.getMessage(), n.isRead(), n.getCreatedAt()))
+                .toList();
+    }
+
+    @Override
+    @PreAuthorize("hasRole('LANDLORD')")
+    @Transactional
+    public void markNotificationsRead() {
+        User landlord = getCurrentUser();
+        List<LandlordNotification> list = notificationRepository.findTop20ByLandlordIdOrderByCreatedAtDesc(landlord.getId());
+        list.forEach(n -> n.setRead(true));
+        notificationRepository.saveAll(list);
+    }
+
+
     @Override
     @PreAuthorize("hasRole('LANDLORD')")
     @Transactional
@@ -189,7 +331,7 @@ public class UnitServiceImpl implements UnitService {
         if (tenant.getRole() != Role.TENANT) {
             throw new ApiException(HttpStatus.BAD_REQUEST, "ERR_INVALID_ROLE", "Selected user is not a tenant");
         }
-        // <--- ADDED: Policy rule — one active unit per tenant
+
         if (unitRepository.existsByTenantId(tenant.getId())) {
             throw new ApiException(HttpStatus.CONFLICT, "ERR_TENANT_ALREADY_ASSIGNED", "Tenant is already assigned to another unit");
         }
@@ -221,9 +363,13 @@ public class UnitServiceImpl implements UnitService {
                 unit.getId(),
                 unit.getUnitNumber(),
                 unit.getPropertyName(),
+                unit.getLocation(),
+                unit.getDescription(),
                 unit.getMonthlyRent(),
+                unit.getRoomType(),
+                unit.getPhotoUrl(),
                 unit.getUnitStatus(),
-                unit.getLandlord().getFullName(),  // <--- ADDED: Landlord name
+                unit.getLandlord().getFullName(),
                 unit.getLandlord().getPhoneNumber(),
                 showTenant ? unit.getTenant().getFullName() : null,
                 showTenant ? unit.getTenant().getPhoneNumber() : null
