@@ -72,13 +72,11 @@
             <groupId>com.walter.toolkit</groupId>
             <artifactId>security-starter</artifactId>
             <version>0.0.1-SNAPSHOT</version>
-            <scope>system</scope>
         </dependency>
         <dependency>
             <groupId>com.PaymentKit</groupId>
             <artifactId>PaymentKit</artifactId>
             <version>0.0.1-SNAPSHOT</version>
-            <scope>system</scope>
         </dependency>
         <dependency>
             <groupId>org.springframework.boot</groupId>
